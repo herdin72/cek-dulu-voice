@@ -1,0 +1,20 @@
+{
+  "name": "cek-dulu-voice",
+  "version": "1.0.0",
+  "description": "Cek Dulu: a bilingual Indonesian/English scam-check phone hotline built on Twilio ConversationRelay and Gemini.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "mockcall": "node scripts/mock-call.js",
+    "start": "node src/server.js",
+    "deploy": "wrangler deploy"
+  },
+  "keywords": ["twilio", "conversationrelay", "voice-ai", "scam", "indonesia", "gemini"],
+  "author": "Herdin Mursyidan",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}

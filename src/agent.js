@@ -1,0 +1,164 @@
+// Conversation logic for "Cek Dulu", a bilingual (Indonesian/English) scam-check phone hotline.
+// Transport-agnostic: the ConversationRelay handler feeds caller utterances in and streams
+// tokens out. The LLM is pluggable: the rule-based mock (offline tests and fallback) or Gemini.
+
+export const RED_FLAGS = [
+  { id: 'upfront_fee', weight: 3, re: /(deposit|top ?up|bayar dulu|biaya admin|biaya pendaftaran|transfer dulu|pay first|upfront|registration fee|\bfee\b)/i,
+    id_txt: 'diminta bayar atau top up dulu', en_txt: 'asked to pay or top up first' },
+  { id: 'task_like', weight: 3, re: /(\blike\b|follow|rating|review|tugas|\btask|misi|mission)/i,
+    id_txt: 'ditawari kerja "tugas" like, follow atau rating berbayar', en_txt: 'offered paid "tasks" like liking or rating' },
+  { id: 'too_good', weight: 2, re: /(\d+\s?(juta|jt|rb|ribu|k)\s?(per|\/|se)\s?(hari|day))|(cuan|untung besar|guaranteed|pasti untung|easy money|double your)/i,
+    id_txt: 'dijanjikan untung besar dan cepat', en_txt: 'promised big, fast profit' },
+  { id: 'unknown_contact', weight: 2, re: /(telegram|whatsapp|\bwa\b|nomor asing|orang asing|stranger|unknown number|tiba-tiba|out of nowhere)/i,
+    id_txt: 'dihubungi orang tak dikenal lewat chat', en_txt: 'contacted by a stranger over chat' },
+  { id: 'secrecy_urgency', weight: 2, re: /(sekarang juga|cepat|buru|urgent|limited|jangan bilang|rahasia|today only|right now)/i,
+    id_txt: 'disuruh buru-buru atau merahasiakan', en_txt: 'pressured to hurry or keep it secret' },
+  { id: 'credentials', weight: 3, re: /(\botp\b|kode verifikasi|\bpin\b|password|\bseed\b|private key|kata sandi|one-time code)/i,
+    id_txt: 'diminta kode OTP, PIN, atau kata sandi', en_txt: 'asked for a one-time code, PIN or password' },
+  { id: 'impersonation', weight: 2, re: /(ngaku|mengaku|pretend|claims? to be|atas nama|dari bank|from the bank|kurir|courier|polisi|police|pajak|tax office)/i,
+    id_txt: 'dihubungi orang yang mengaku dari bank, kurir atau instansi', en_txt: 'contacted by someone claiming to be a bank, courier or official' },
+];
+
+const ID_WORDS = /\b(saya|aku|gue|gw|nggak|gak|enggak|tidak|yang|dan|dari|kerja|bayar|dong|nih|apa|katanya|disuruh|terus|udah|sudah|kok|ini|itu|tolong|minta)\b/i;
+
+export function detectLang(text, hint) {
+  if (hint && /^id/i.test(hint)) return 'id';
+  if (hint && /^en/i.test(hint)) return 'en';
+  return ID_WORDS.test(text || '') ? 'id' : 'en';
+}
+
+export function scoreRisk(transcript) {
+  const hits = RED_FLAGS.filter((f) => f.re.test(transcript || ''));
+  const score = hits.reduce((s, f) => s + f.weight, 0);
+  const level = score >= 5 ? 'high' : score >= 2 ? 'medium' : 'low';
+  return { score, level, hits };
+}
+
+export function systemPrompt(lang) {
+  return [
+    'You are "Cek Dulu" ("check first"), a calm phone hotline that helps people in Indonesia check whether a job offer, message, investment or deal is a scam.',
+    'This is a live phone call: reply in one or two short spoken sentences, under 40 words. No markdown, emoji, lists or URLs.',
+    `Reply in ${lang === 'id' ? 'casual, polite Indonesian (use "kamu")' : 'plain English'}. If the caller switches language, switch with them.`,
+    'Ask at most two short clarifying questions (how they were contacted, whether they were asked to pay or share a code), then give a verdict: likely scam, unclear, or looks okay. Name the main red flag and one safe next step.',
+    'Never ask for or repeat OTP codes, PINs, passwords, ID numbers, card or bank details. If the caller starts reading one out, stop them kindly and tell them never to share it.',
+    'You are not the police or a bank. If money is already lost, tell them to call their bank right away and report through the official channel.',
+    'If you were interrupted, do not repeat what you already said; answer the new thing the caller said.',
+  ].join(' ');
+}
+
+// Short context the model gets every turn: the rule-based flags heard so far.
+export function riskContext(risk, lang) {
+  if (!risk.hits.length) return 'Rule-based check: no red flags detected yet.';
+  const names = risk.hits.map((h) => (lang === 'id' ? h.id_txt : h.en_txt)).join('; ');
+  return `Rule-based check: risk ${risk.level} (score ${risk.score}). Red flags heard: ${names}.`;
+}
+
+export function verdictText(lang, risk) {
+  const flags = risk.hits.map((h) => (lang === 'id' ? h.id_txt : h.en_txt)).slice(0, 2).join(lang === 'id' ? ' dan ' : ' and ');
+  if (risk.level === 'high') {
+    return lang === 'id'
+      ? `Ini kemungkinan besar penipuan, karena kamu ${flags}. Jangan transfer apa pun dan blokir kontaknya.`
+      : `This is very likely a scam, because you were ${flags}. Don't send any money and block the contact.`;
+  }
+  if (risk.level === 'medium') {
+    return lang === 'id'
+      ? `Masih belum jelas, tapi ada tanda bahaya: kamu ${flags}. Cek dulu nama perusahaannya di situs resmi sebelum lanjut.`
+      : `It's unclear, but there's a warning sign: you were ${flags}. Check the company on its official site before going further.`;
+  }
+  return lang === 'id'
+    ? 'Sejauh ini belum ada tanda penipuan yang jelas. Tetap jangan pernah kasih kode OTP ke siapa pun.'
+    : "So far I don't see clear scam signs. Still, never share a one-time code with anyone.";
+}
+
+export function* wordTokens(text) {
+  for (const w of text.split(/(\s+)/)) if (w) yield w;
+}
+
+// Deterministic stand-in for the LLM. Used offline, in tests, and as the fallback
+// whenever Gemini is slow or unavailable, so a caller never hears dead air.
+export async function* mockLLM({ lang, transcript, turn, signal }) {
+  const risk = scoreRisk(transcript);
+  let reply;
+  if (turn < 2 && risk.level !== 'high') {
+    reply = lang === 'id'
+      ? 'Oke, aku catat. Kamu dihubungi lewat apa, dan apakah diminta bayar atau transfer sesuatu?'
+      : 'Got it. How did they contact you, and did they ask you to pay or transfer anything?';
+  } else {
+    reply = verdictText(lang, risk);
+  }
+  for (const w of wordTokens(reply)) {
+    if (signal?.aborted) return;
+    yield w;
+  }
+}
+
+export const MAX_HISTORY = 12; // keep prompts small: lower latency, fewer tokens
+
+export class CekDuluSession {
+  constructor({ llm = mockLLM, lang = 'id' } = {}) {
+    this.llm = llm;
+    this.lang = lang;
+    this.langLocked = false;
+    this.history = []; // { role: 'caller' | 'agent', text, interrupted? }
+    this.turn = 0;
+    this.interruptedAt = null;
+  }
+
+  callerTranscript() {
+    return this.history.filter((m) => m.role === 'caller').map((m) => m.text).join(' ');
+  }
+
+  // Caller picked a language on the keypad; text detection no longer overrides it.
+  setLanguage(lang) {
+    this.lang = lang === 'en' ? 'en' : 'id';
+    this.langLocked = true;
+  }
+
+  // Yields reply tokens for one caller turn. Pass an AbortSignal to stop mid-stream.
+  async *respond(utterance, langHint, { signal } = {}) {
+    if (!this.langLocked) this.lang = detectLang(utterance, langHint);
+    this.history.push({ role: 'caller', text: utterance });
+    if (this.history.length > MAX_HISTORY) this.history.splice(0, this.history.length - MAX_HISTORY);
+    const risk = this.risk();
+    const agentTurn = { role: 'agent', text: '' };
+    const priorHistory = this.history.slice();
+    this.history.push(agentTurn);
+    try {
+      for await (const token of this.llm({
+        lang: this.lang,
+        transcript: this.callerTranscript(),
+        turn: this.turn,
+        history: priorHistory,
+        system: systemPrompt(this.lang),
+        context: riskContext(risk, this.lang),
+        risk,
+        interruptedAt: this.interruptedAt,
+        signal,
+      })) {
+        if (signal?.aborted) break;
+        agentTurn.text += token;
+        yield token;
+      }
+    } finally {
+      if (!agentTurn.text && this.history.at(-1) === agentTurn) this.history.pop();
+      this.interruptedAt = null;
+      this.turn += 1;
+    }
+  }
+
+  // Twilio reports what the caller actually heard before cutting in. Keep only that in
+  // history, so the model knows the rest of its reply was never delivered.
+  interrupt(utteranceUntilInterrupt) {
+    this.interruptedAt = utteranceUntilInterrupt || '';
+    const last = this.history.at(-1);
+    if (last && last.role === 'agent') {
+      last.text = utteranceUntilInterrupt || '';
+      last.interrupted = true;
+      if (!last.text) this.history.pop();
+    }
+  }
+
+  risk() {
+    return scoreRisk(this.callerTranscript());
+  }
+}

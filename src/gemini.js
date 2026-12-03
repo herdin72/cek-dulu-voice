@@ -1,0 +1,157 @@
+// Gemini adapter for Cek Dulu: streams a reply token-by-token so Twilio can start speaking
+// before the model has finished. Follows the same rules as the custom.gemini helper:
+//  - host generativelanguage.googleapis.com, API v1beta, redirects refused
+//  - the key travels only in the x-goog-api-key header (never in the URL, never logged)
+//  - use 3.5+ models (2.x return 404 for new users); default gemini-3.5-flash-lite
+// The key comes from the GEMINI_API_KEY secret that the project owner sets on the host.
+
+import { mockLLM } from './agent.js';
+
+export const GEMINI_HOST = 'generativelanguage.googleapis.com';
+export const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+
+export function buildRequest({ system, context, history, interruptedAt, thinking = 'minimal' }) {
+  const contents = [];
+  for (const m of history) {
+    const role = m.role === 'agent' ? 'model' : 'user';
+    let text = m.text;
+    if (m.role === 'agent' && m.interrupted) text += ' [caller interrupted me here]';
+    const prev = contents.at(-1);
+    if (prev && prev.role === role) prev.parts[0].text += `\n${text}`; // keep roles alternating
+    else contents.push({ role, parts: [{ text }] });
+  }
+  while (contents.length && contents[0].role !== 'user') contents.shift();
+  const sys = [system, context];
+  if (interruptedAt !== null && interruptedAt !== undefined) {
+    sys.push('The caller just interrupted your last reply. Respond to what they said now; keep it even shorter.');
+  }
+  const body = {
+    systemInstruction: { parts: [{ text: sys.filter(Boolean).join('\n') }] },
+    contents,
+    generationConfig: { temperature: 0.4, maxOutputTokens: 160 },
+  };
+  if (thinking) body.generationConfig.thinkingConfig = { thinkingLevel: thinking };
+  return body;
+}
+
+// Parses a Server-Sent Events body from streamGenerateContent?alt=sse and yields text pieces.
+export async function* parseSSE(stream) {
+  const decoder = new TextDecoder();
+  let buf = '';
+  for await (const chunk of stream) {
+    buf += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+    let idx;
+    while ((idx = buf.search(/\r?\n\r?\n/)) !== -1) {
+      const event = buf.slice(0, idx);
+      buf = buf.slice(idx).replace(/^\r?\n\r?\n/, '');
+      yield* textFromEvent(event);
+    }
+  }
+  if (buf.trim()) yield* textFromEvent(buf);
+}
+
+function* textFromEvent(event) {
+  const data = event.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('');
+  if (!data || data === '[DONE]') return;
+  let json;
+  try { json = JSON.parse(data); } catch { return; }
+  const parts = json?.candidates?.[0]?.content?.parts || [];
+  for (const p of parts) if (p.text && !p.thought) yield p.text;
+}
+
+// Makes a ReadableStream / Node stream async-iterable in both Node and Workers.
+async function* iterateBody(body) {
+  if (body && typeof body[Symbol.asyncIterator] === 'function') { yield* body; return; }
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      yield value;
+    }
+  } finally { reader.releaseLock?.(); }
+}
+
+class TimeoutError extends Error {}
+
+function withTimeout(promise, ms, onTimeout) {
+  let t;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { t = setTimeout(() => { onTimeout?.(); reject(new TimeoutError('timeout')); }, ms); }),
+  ]).finally(() => clearTimeout(t));
+}
+
+// Returns an llm(opts) async generator compatible with CekDuluSession.
+// If Gemini gives no first token within firstTokenMs, fails, or is rate-limited, the
+// rule-based fallback speaks instead, so the caller never waits in silence.
+export function createGeminiLLM({
+  apiKey,
+  model = DEFAULT_MODEL,
+  fetchImpl = globalThis.fetch,
+  firstTokenMs = 2500,
+  totalMs = 8000,
+  fallback = mockLLM,
+  thinking = 'minimal',
+  log = () => {},
+  now = () => Date.now(),
+} = {}) {
+  if (!apiKey) throw new Error('GEMINI_API_KEY is not set');
+  let cooldownUntil = 0; // after a 429, skip Gemini for a minute instead of hammering it
+
+  return async function* geminiLLM(opts) {
+    const { signal } = opts;
+    if (now() < cooldownUntil) { log({ event: 'gemini_skipped', reason: 'cooldown' }); yield* fallback(opts); return; }
+
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    const started = now();
+    let gotToken = false;
+    const total = setTimeout(() => controller.abort(), totalMs);
+    try {
+      const url = `https://${GEMINI_HOST}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+      const res = await withTimeout(fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify(buildRequest({ ...opts, thinking })),
+        signal: controller.signal,
+        redirect: 'error',
+      }), firstTokenMs, () => controller.abort());
+      if (!res.ok) {
+        if (res.status === 429) cooldownUntil = now() + 60_000;
+        throw new Error(`gemini_http_${res.status}`);
+      }
+      const it = parseSSE(iterateBody(res.body))[Symbol.asyncIterator]();
+      const remaining = Math.max(1, firstTokenMs - (now() - started));
+      let first = await withTimeout(it.next(), remaining, () => controller.abort());
+      while (!first.done && !first.value) first = await it.next();
+      if (first.done) throw new Error('gemini_empty');
+      gotToken = true;
+      log({ event: 'gemini_first_token', ms: now() - started });
+      yield first.value;
+      for (;;) {
+        if (signal?.aborted) return;
+        const { done, value } = await it.next();
+        if (done) break;
+        if (value) yield value;
+      }
+    } catch (err) {
+      if (signal?.aborted) return; // caller interrupted: stay quiet, no fallback
+      log({ event: 'gemini_error', reason: err instanceof TimeoutError ? 'first_token_timeout' : String(err.message || err).slice(0, 80) });
+      if (!gotToken) yield* fallback(opts); // mid-reply failure: just end the sentence there
+    } finally {
+      clearTimeout(total);
+      controller.abort();
+      signal?.removeEventListener?.('abort', onAbort);
+    }
+  };
+}
+
+// Picks Gemini when a key is configured, otherwise the offline rule-based agent.
+export function llmFromEnv(env = {}, extra = {}) {
+  if (env.GEMINI_API_KEY) {
+    return createGeminiLLM({ apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || DEFAULT_MODEL, ...extra });
+  }
+  return mockLLM;
+}

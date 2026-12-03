@@ -1,0 +1,10 @@
+# Copy to .dev.vars (Cloudflare local dev) or export as environment variables (Node).
+# Never commit the real file. Leave a value empty to run without it.
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.5-flash-lite
+TWILIO_AUTH_TOKEN=
+# Node only: the public host name Twilio reaches, without https://
+PUBLIC_HOST=
+# Optional ElevenLabs voice IDs (leave empty for Twilio's default voice per language)
+TTS_VOICE_ID=
+TTS_VOICE_ID_EN=
