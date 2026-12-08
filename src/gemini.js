@@ -116,7 +116,7 @@ export function createGeminiLLM({
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify(buildRequest({ ...opts, thinking })),
         signal: controller.signal,
-        redirect: 'error',
+        redirect: 'manual', // Workers reject 'error' without a compat flag; 3xx is treated as failure below
       }), firstTokenMs, () => controller.abort());
       if (!res.ok) {
         if (res.status === 429) cooldownUntil = now() + 60_000;
@@ -154,4 +154,25 @@ export function llmFromEnv(env = {}, extra = {}) {
     return createGeminiLLM({ apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || DEFAULT_MODEL, ...extra });
   }
   return mockLLM;
+}
+
+// One tiny non-streaming call for /health?deep=1. Returns status, latency and a short error
+// message only; the key is never included.
+export async function geminiProbe(env, fetchImpl = globalThis.fetch) {
+  const model = env.GEMINI_MODEL || DEFAULT_MODEL;
+  const t0 = Date.now();
+  try {
+    const res = await fetchImpl(`https://${GEMINI_HOST}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Jawab satu kata: halo' }] }], generationConfig: { maxOutputTokens: 20, thinkingConfig: { thinkingLevel: 'minimal' } } }),
+      redirect: 'manual', // Workers reject 'error' without a compat flag; 3xx is treated as failure below
+    });
+    const txt = await res.text();
+    let msg = '';
+    try { const j = JSON.parse(txt); msg = j?.error ? `${j.error.status || ''} ${j.error.message || ''}` : (j?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join(''); } catch { msg = txt; }
+    return { ok: res.ok, status: res.status, model, ms: Date.now() - t0, msg: String(msg).replace(/AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z_.-]+/g, '[key]').slice(0, 200) };
+  } catch (e) {
+    return { ok: false, status: 0, model, ms: Date.now() - t0, msg: String(e.message || e).slice(0, 120) };
+  }
 }

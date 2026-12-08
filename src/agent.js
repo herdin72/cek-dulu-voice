@@ -35,6 +35,20 @@ export function detectLang(text, current = 'id') {
   return current === 'en' ? 'en' : 'id';
 }
 
+// Short acknowledgements after a verdict ("baik, siap", "oke makasih"). Answering them with the
+// verdict again sounds broken on a call, so the session gives a short closing line instead.
+const ACK = /^(?:\s*(?:baik|oke|ok|okay|okey|siap|iya|ya|yaudah|ya udah|sip|mantap|makasih|terima kasih|thanks|thank you|noted|paham|ngerti|mengerti|baiklah|alright|got it|saya akan blokir(?: kontaknya)?|aku blokir(?: deh)?|akan saya blokir|nanti saya blokir|kak|bang|mas|mbak|deh|dong|ya)\s*[,.!]*)+$/i;
+export function isAcknowledgement(text) {
+  const t = String(text || '').trim();
+  return t.length > 0 && t.split(/\s+/).length <= 8 && ACK.test(t);
+}
+
+export function closingText(lang) {
+  return lang === 'id'
+    ? 'Sip, langkahmu sudah tepat. Ada pesan atau tawaran lain yang mau dicek? Kalau sudah cukup, bilang saja sudah cukup.'
+    : "Great, that's the right move. Anything else you want to check? If not, just say that's all.";
+}
+
 export function scoreRisk(transcript) {
   const hits = RED_FLAGS.filter((f) => f.re.test(transcript || ''));
   const score = hits.reduce((s, f) => s + f.weight, 0);
@@ -53,6 +67,7 @@ export function systemPrompt(lang) {
     'Never ask for or repeat OTP codes, PINs, passwords, ID numbers, card or bank details. If the caller starts reading one out, stop them kindly and tell them never to share it.',
     'You are not the police or a bank. If money is already lost, tell them to call their bank right away and report through the official channel.',
     'If you were interrupted, do not repeat what you already said; answer the new thing the caller said.',
+    'Once you have given a verdict, never repeat it. If the caller just agrees or says thanks, give a short closing: confirm their step and ask if there is anything else to check.',
   ].join(' ');
 }
 
@@ -112,6 +127,7 @@ export class CekDuluSession {
     this.history = []; // { role: 'caller' | 'agent', text, interrupted? }
     this.turn = 0;
     this.interruptedAt = null;
+    this.verdictGiven = false;
   }
 
   callerTranscript() {
@@ -130,6 +146,14 @@ export class CekDuluSession {
     this.history.push({ role: 'caller', text: utterance });
     if (this.history.length > MAX_HISTORY) this.history.splice(0, this.history.length - MAX_HISTORY);
     const risk = this.risk();
+    if (this.verdictGiven && isAcknowledgement(utterance)) {
+      const line = closingText(this.lang);
+      this.history.push({ role: 'agent', text: line });
+      this.interruptedAt = null;
+      this.turn += 1;
+      for (const w of wordTokens(line)) { if (signal?.aborted) return; yield w; }
+      return;
+    }
     const agentTurn = { role: 'agent', text: '' };
     const priorHistory = this.history.slice();
     this.history.push(agentTurn);
@@ -151,6 +175,7 @@ export class CekDuluSession {
       }
     } finally {
       if (!agentTurn.text && this.history.at(-1) === agentTurn) this.history.pop();
+      if (/penipuan|tanda bahaya|belum ada tanda|scam|warning sign|scam signs|blokir|block the contact|jangan transfer|don't send/i.test(agentTurn.text)) this.verdictGiven = true;
       this.interruptedAt = null;
       this.turn += 1;
     }

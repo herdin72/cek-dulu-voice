@@ -45,7 +45,7 @@ test('streams tokens from SSE and sends the key only in a header', async () => {
   assert.match(url, new RegExp(`/v1beta/models/${DEFAULT_MODEL}:streamGenerateContent\\?alt=sse$`));
   assert.ok(!url.includes(FAKE_KEY));
   assert.equal(init.headers['x-goog-api-key'], FAKE_KEY);
-  assert.equal(init.redirect, 'error');
+  assert.equal(init.redirect, 'manual');
   assert.ok(!JSON.stringify(logs).includes(FAKE_KEY));
   assert.ok(logs.some((l) => l.event === 'gemini_first_token'));
 });

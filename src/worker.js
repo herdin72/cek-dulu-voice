@@ -6,9 +6,10 @@
 import { RelayConnection } from './relay.js';
 import { twiml, wsUrl } from './twiml.js';
 import { validateTwilio } from './signature.js';
-import { llmFromEnv } from './gemini.js';
+import { llmFromEnv, geminiProbe } from './gemini.js';
 
 const log = (o) => console.log(JSON.stringify(o));
+let lastProbe = 0; // /health?deep=1 runs at most once per 30 s per isolate (no quota burn)
 
 export default {
   async fetch(request, env) {
@@ -16,6 +17,10 @@ export default {
     const publicHost = env.PUBLIC_HOST || url.host;
 
     if (url.pathname === '/health') {
+      if (url.searchParams.get('deep') === '1' && env.GEMINI_API_KEY && Date.now() - lastProbe > 30_000) {
+        lastProbe = Date.now();
+        return Response.json(await geminiProbe(env));
+      }
       return Response.json({ ok: true, llm: env.GEMINI_API_KEY ? 'gemini' : 'rules' });
     }
 

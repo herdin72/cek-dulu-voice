@@ -96,3 +96,29 @@ test('model gets the rule-based flags as context', async () => {
   assert.equal(seen.history.at(-1).role, 'caller');
   assert.match(riskContext(scoreRisk(''), 'en'), /no red flags/);
 });
+
+test('8 Dec 2nd test call: after the verdict, "Baik, siap. Saya akan blokir kontaknya." gets a closing, not the verdict again', async () => {
+  const s = new CekDuluSession();
+  const say = async (u) => { let o = ''; for await (const t of s.respond(u, 'id-ID')) o += t; return o; };
+  const v = await say('Saya dapat tawaran kerja lewat WhatsApp, gajinya besar, tapi disuruh top up dulu.');
+  assert.match(v, /penipuan/);
+  const c = await say('Baik, siap. Saya akan blokir kontaknya.');
+  assert.doesNotMatch(c, /kemungkinan besar penipuan/);
+  assert.match(c, /lain yang mau dicek/);
+  assert.equal(s.lang, 'id');
+});
+
+test('acknowledgement detection', async () => {
+  const { isAcknowledgement } = await import('../src/agent.js');
+  assert.ok(isAcknowledgement('Baik, siap.'));
+  assert.ok(isAcknowledgement('oke makasih'));
+  assert.ok(isAcknowledgement('Siap, saya akan blokir kontaknya'));
+  assert.ok(!isAcknowledgement('oke tapi mereka minta kode OTP juga'));
+  assert.ok(!isAcknowledgement(''));
+});
+
+test('acknowledgement before any verdict goes to the model as normal', async () => {
+  const s = new CekDuluSession();
+  let o = ''; for await (const t of s.respond('oke', 'id-ID')) o += t;
+  assert.doesNotMatch(o, /lain yang mau dicek/);
+});

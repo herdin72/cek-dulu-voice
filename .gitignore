@@ -6,3 +6,5 @@ node_modules/
 NOTES.md
 *.log
 dist/
+.deploy/
+docs/TEST-CALL.md
