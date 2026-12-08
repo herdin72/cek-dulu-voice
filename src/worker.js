@@ -6,7 +6,9 @@
 import { RelayConnection } from './relay.js';
 import { twiml, wsUrl } from './twiml.js';
 import { validateTwilio } from './signature.js';
-import { llmFromEnv, geminiProbe } from './gemini.js';
+import { llmFromEnv, geminiProbe, createGeminiLLM } from './gemini.js';
+import { CekDuluSession } from './agent.js';
+let lastDebug = 0;
 
 const log = (o) => console.log(JSON.stringify(o));
 let lastProbe = 0; // /health?deep=1 runs at most once per 30 s per isolate (no quota burn)
@@ -22,6 +24,18 @@ export default {
         return Response.json(await geminiProbe(env));
       }
       return Response.json({ ok: true, llm: env.GEMINI_API_KEY ? 'gemini' : 'rules' });
+    }
+
+    if (url.pathname.startsWith('/debug/') && env.DEBUG_TOKEN && url.searchParams.get('t') === env.DEBUG_TOKEN) {
+      if (url.pathname === '/debug/calls') return env.CALLS.get(env.CALLS.idFromName('__debuglog')).fetch('https://do/__read');
+      if (Date.now() - lastDebug < 10_000) return new Response('wait', { status: 429 });
+      lastDebug = Date.now();
+      if (url.pathname === '/debug/llm-test') return Response.json(await llmSelfTest(env));
+      if (url.pathname === '/debug/do-test') {
+        const hint = url.searchParams.get('hint') || undefined;
+        const stub = env.CALLS.get(env.CALLS.idFromName('__selftest_' + (hint || 'none')), hint ? { locationHint: hint } : undefined);
+        return stub.fetch('https://do/__selftest?' + url.searchParams.toString());
+      }
     }
 
     if (url.pathname === '/twiml') {
@@ -54,27 +68,71 @@ export default {
   },
 };
 
+async function llmSelfTest(env, ftms = 2500, thinking = 'minimal', model) {
+  const events = [];
+  const t0 = Date.now();
+  const llm = createGeminiLLM({ apiKey: env.GEMINI_API_KEY, backupModel: model ? null : 'gemini-3.5-flash-lite', model: model || env.GEMINI_MODEL || undefined, firstTokenMs: ftms, totalMs: ftms + 8000, thinking: thinking === 'none' ? null : thinking, log: (e) => events.push({ ...e, at: Date.now() - t0 }), fallback: async function* () { yield '[FALLBACK]'; } });
+  const s = new CekDuluSession({ llm });
+  const turns = [];
+  for (const u of ['Saya dapat tawaran dari WhatsApp tentang kerjaan, tetapi harus bayar uang pendaftaran dulu. Gimana menurutmu?', 'Tapi kira-kira beneran atau enggak kerjaan kalau ditawarin lewat WhatsApp?']) {
+    const st = Date.now(); let first = null; let text = '';
+    for await (const tok of s.respond(u, 'id-ID', {})) { if (first === null) first = Date.now() - st; text += tok; }
+    turns.push({ firstMs: first, totalMs: Date.now() - st, text: text.slice(0, 300) });
+  }
+  let loc = '';
+  try { const tr = await (await fetch('https://www.cloudflare.com/cdn-cgi/trace')).text(); loc = (tr.match(/^(colo|loc)=.*$/gm) || []).join(' '); } catch {}
+  return { loc, model: model || env.GEMINI_MODEL || 'default', turns, events };
+}
+
 export class CallRelay {
   constructor(state, env) {
     this.state = state;
     this.env = env;
     this.conn = null;
+    this.events = [];
   }
 
-  async fetch() {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === '/__selftest') return Response.json(await llmSelfTest(this.env, Number(url.searchParams.get('ftms')) || 2500, url.searchParams.get('th') || 'minimal', url.searchParams.get('m') || undefined));
+    if (url.pathname === '/__append') {
+      const list = (await this.state.storage.get('calls')) || [];
+      list.push(await request.json());
+      await this.state.storage.put('calls', list.slice(-10));
+      return new Response('ok');
+    }
+    if (url.pathname === '/__read') return Response.json((await this.state.storage.get('calls')) || []);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
-    const send = (obj) => server.send(JSON.stringify(obj));
+    const t0 = Date.now();
+    const dlog = (o) => {
+      log(o);
+      if (this.events.length < 60) {
+        const e = { ...o, at: Date.now() - t0 };
+        for (const k of Object.keys(e)) if (typeof e[k] === 'string') e[k] = e[k].slice(0, 120);
+        this.events.push(e);
+      }
+    };
+    const send = (obj) => {
+      if (obj && obj.type === 'text' && obj.token && this.events.length < 60) this.events.push({ event: 'out', at: Date.now() - t0, tok: String(obj.token).slice(0, 60) });
+      server.send(JSON.stringify(obj));
+    };
     if (this.conn) this.conn.attach(send); // reconnect of the same call
-    else this.conn = new RelayConnection({ llm: llmFromEnv(this.env, { log }), send, log });
+    else this.conn = new RelayConnection({ llm: llmFromEnv(this.env, { log: dlog }), send, log: dlog });
     const conn = this.conn;
     server.addEventListener('message', (event) => {
       let msg;
       try { msg = JSON.parse(event.data); } catch { return; }
-      conn.handle(msg).catch((e) => log({ event: 'handle_failed', reason: String(e.message || e).slice(0, 80) }));
+      if (msg && msg.type === 'prompt' && msg.last !== false && this.events.length < 60) this.events.push({ event: 'prompt', at: Date.now() - t0, lang: msg.lang, text: String(msg.voicePrompt || '').slice(0, 60) });
+      conn.handle(msg).catch((e) => dlog({ event: 'handle_failed', reason: String(e.message || e).slice(0, 80) }));
     });
-    server.addEventListener('close', () => conn.cancelReply());
+    server.addEventListener('close', () => {
+      conn.cancelReply();
+      let colo = request.cf && request.cf.colo;
+      const rec = { when: new Date().toISOString(), colo: colo || null, events: this.events };
+      this.state.waitUntil?.(this.env.CALLS.get(this.env.CALLS.idFromName('__debuglog')).fetch('https://do/__append', { method: 'POST', body: JSON.stringify(rec) }).catch(() => {}));
+    });
     return new Response(null, { status: 101, webSocket: client });
   }
 }

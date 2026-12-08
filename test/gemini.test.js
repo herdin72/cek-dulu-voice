@@ -123,3 +123,23 @@ test('without a key the app runs on the rule-based agent', () => {
   assert.equal(llmFromEnv({}), mockLLM);
   assert.throws(() => createGeminiLLM({}), /GEMINI_API_KEY/);
 });
+
+test('a 429/503 from the main model is retried once on the backup model', async () => {
+  const { createGeminiLLM } = await import('../src/gemini.js');
+  const urls = [];
+  const enc = new TextEncoder();
+  const fetchImpl = async (url) => {
+    urls.push(url);
+    if (urls.length === 1) return new Response('{"error":"busy"}', { status: 503 });
+    const ev = { candidates: [{ content: { role: 'model', parts: [{ text: 'Halo dari cadangan.' }] } }] };
+    return new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`)); c.close(); } }), { status: 200 });
+  };
+  const events = [];
+  const llm = createGeminiLLM({ apiKey: 'k', model: 'main-m', backupModel: 'backup-m', fetchImpl, log: (e) => events.push(e), fallback: async function* () { yield 'FALLBACK'; } });
+  let out = '';
+  for await (const t of llm({ history: [{ role: 'caller', text: 'halo' }], system: 's', context: 'c' })) out += t;
+  assert.equal(out, 'Halo dari cadangan.');
+  assert.match(urls[0], /main-m/);
+  assert.match(urls[1], /backup-m/);
+  assert.ok(events.some((e) => e.event === 'gemini_backup_used'));
+});

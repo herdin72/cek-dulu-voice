@@ -21,7 +21,15 @@ export function redact(text) {
   return String(text || '').replace(LONG_NUMBER, '[number removed]');
 }
 
-const GOODBYE = /\b(sudah cukup|udah cukup|makasih ya|terima kasih,? (?:dah|daah|bye)|bye|goodbye|that's all|dadah)\b/i;
+const GOODBYE = /\b(sudah cukup|udah cukup|makasih ya|terima kasih,? (?:dah|daah|bye)|bye|goodbye|that's all|dadah|sampai jumpa)\b/i;
+// Short utterances that only mean "I'm done" ("cukup, cukup", "udah", "selesai").
+const DONE_ONLY = /^(?:\s*(?:cukup|sudah|udah|udahan|selesai|dadah|dah|bye|itu aja|itu saja|sekian|enough|done|that's all|ya|oke|ok|makasih|terima kasih)\s*[,.!]*)+$/i;
+export function isGoodbye(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (GOODBYE.test(t)) return true;
+  return t.split(/\s+/).length <= 6 && DONE_ONLY.test(t) && /(cukup|sudah|udah|selesai|dadah|\bdah\b|bye|itu aja|itu saja|sekian|enough|done|that's all)/i.test(t);
+}
 
 export class RelayConnection {
   constructor({
@@ -151,7 +159,7 @@ export class RelayConnection {
       return;
     }
 
-    if (GOODBYE.test(text) && this.session.turn > 0) {
+    if (isGoodbye(text) && this.session.turn > 0) {
       this.session.history.push({ role: 'caller', text });
       this.current = null;
       this.finish('caller_goodbye');

@@ -3,7 +3,7 @@
 // tokens out. The LLM is pluggable: the rule-based mock (offline tests and fallback) or Gemini.
 
 export const RED_FLAGS = [
-  { id: 'upfront_fee', weight: 3, re: /(deposit|top ?up|bayar dulu|biaya admin|biaya pendaftaran|transfer dulu|pay first|upfront|registration fee|\bfee\b)/i,
+  { id: 'upfront_fee', weight: 3, re: /(deposit|top ?up|bayar (?:uang |biaya )?(?:\w+ )?(?:dulu|duluan|tahulu|dahulu|di awal)|(?:uang|biaya|bayar)\s+(?:pendaf\w*|daftar|registrasi|admin\w*|administrasi|jaminan|pelatihan|seragam)|pendaftaran|pendaptaran|biaya admin|transfer dulu|pay first|upfront|registration fee|\bfee\b)/i,
     id_txt: 'diminta bayar atau top up dulu', en_txt: 'asked to pay or top up first' },
   { id: 'task_like', weight: 3, re: /(\blike\b|follow|rating|review|tugas|\btask|misi|mission)/i,
     id_txt: 'ditawari kerja "tugas" like, follow atau rating berbayar', en_txt: 'offered paid "tasks" like liking or rating' },
@@ -63,7 +63,7 @@ export function systemPrompt(lang) {
     lang === 'id'
       ? 'Always reply in casual, polite Bahasa Indonesia (use "kamu"), even if the transcript contains English words or looks garbled. Never reply in English; the caller can press 2 for English.'
       : 'Reply in plain English. The caller chose English.',
-    'Ask at most two short clarifying questions (how they were contacted, whether they were asked to pay or share a code), then give a verdict: likely scam, unclear, or looks okay. Name the main red flag and one safe next step.',
+    'Never repeat a sentence you already said; move the conversation forward. Ask at most two short clarifying questions (how they were contacted, whether they were asked to pay or share a code), then give a verdict: likely scam, unclear, or looks okay. Name the main red flag and one safe next step.',
     'Never ask for or repeat OTP codes, PINs, passwords, ID numbers, card or bank details. If the caller starts reading one out, stop them kindly and tell them never to share it.',
     'You are not the police or a bank. If money is already lost, tell them to call their bank right away and report through the official channel.',
     'If you were interrupted, do not repeat what you already said; answer the new thing the caller said.',
@@ -101,16 +101,34 @@ export function* wordTokens(text) {
 
 // Deterministic stand-in for the LLM. Used offline, in tests, and as the fallback
 // whenever Gemini is slow or unavailable, so a caller never hears dead air.
-export async function* mockLLM({ lang, transcript, turn, signal }) {
+const FOLLOW_UPS = {
+  id: [
+    'Satu lagi, apakah mereka minta data pribadi seperti KTP atau nomor rekening?',
+    'Coba cek nama perusahaannya di situs atau akun resmi mereka. Perusahaan resmi tidak pernah minta bayaran untuk melamar.',
+    'Kalau ragu, jangan lanjutkan dulu. Ada hal lain dari tawaran itu yang mau kamu ceritakan?',
+  ],
+  en: [
+    'One more thing: did they ask for personal data like your ID or bank account?',
+    'Check the company on its official site or account. Real employers never charge you to apply.',
+    "If in doubt, don't go ahead. Is there anything else about the offer you want to tell me?",
+  ],
+};
+
+// Deterministic stand-in for the LLM. Used offline, in tests, and as the fallback
+// whenever Gemini is slow or unavailable, so a caller never hears dead air.
+// It never says the same sentence twice in a row: after the verdict it moves to follow-ups.
+export async function* mockLLM({ lang, transcript, turn, signal, history = [] }) {
   const risk = scoreRisk(transcript);
-  let reply;
+  const said = history.filter((m) => m.role === 'agent').map((m) => m.text.trim());
+  const L = lang === 'en' ? 'en' : 'id';
+  const candidates = [];
   if (turn < 2 && risk.level !== 'high') {
-    reply = lang === 'id'
+    candidates.push(L === 'id'
       ? 'Oke, aku catat. Kamu dihubungi lewat apa, dan apakah diminta bayar atau transfer sesuatu?'
-      : 'Got it. How did they contact you, and did they ask you to pay or transfer anything?';
-  } else {
-    reply = verdictText(lang, risk);
+      : 'Got it. How did they contact you, and did they ask you to pay or transfer anything?');
   }
+  candidates.push(verdictText(L, risk), ...FOLLOW_UPS[L]);
+  const reply = candidates.find((c) => !said.includes(c.trim())) || FOLLOW_UPS[L][said.length % FOLLOW_UPS[L].length];
   for (const w of wordTokens(reply)) {
     if (signal?.aborted) return;
     yield w;

@@ -2,13 +2,15 @@
 // before the model has finished. Follows the same rules as the custom.gemini helper:
 //  - host generativelanguage.googleapis.com, API v1beta, redirects refused
 //  - the key travels only in the x-goog-api-key header (never in the URL, never logged)
-//  - use 3.5+ models (2.x return 404 for new users); default gemini-3.5-flash-lite
+//  - use 3.5+ models (2.x return 404 for new users); default gemini-3.5-flash
 // The key comes from the GEMINI_API_KEY secret that the project owner sets on the host.
 
 import { mockLLM } from './agent.js';
 
 export const GEMINI_HOST = 'generativelanguage.googleapis.com';
-export const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+// gemini-3.5-flash: measured 8 Dec 2026 from Durable Objects in 5 regions, first token 0.4-1.2 s
+// (10/10). flash-lite was erratic (0.4-9.7 s), so most turns hit the timeout and fell back.
+export const DEFAULT_MODEL = 'gemini-3.5-flash';
 
 export function buildRequest({ system, context, history, interruptedAt, thinking = 'minimal' }) {
   const contents = [];
@@ -85,9 +87,12 @@ function withTimeout(promise, ms, onTimeout) {
 // Returns an llm(opts) async generator compatible with CekDuluSession.
 // If Gemini gives no first token within firstTokenMs, fails, or is rate-limited, the
 // rule-based fallback speaks instead, so the caller never waits in silence.
+class HttpError extends Error { constructor(status) { super(`gemini_http_${status}`); this.status = status; } }
+
 export function createGeminiLLM({
   apiKey,
   model = DEFAULT_MODEL,
+  backupModel = null, // tried once when the main model answers 429/5xx (separate free-tier quota)
   fetchImpl = globalThis.fetch,
   firstTokenMs = 2500,
   totalMs = 8000,
@@ -97,11 +102,12 @@ export function createGeminiLLM({
   now = () => Date.now(),
 } = {}) {
   if (!apiKey) throw new Error('GEMINI_API_KEY is not set');
-  let cooldownUntil = 0; // after a 429, skip Gemini for a minute instead of hammering it
+  const cooldownUntil = {}; // per model: after a 429, skip it for a minute instead of hammering it
 
   return async function* geminiLLM(opts) {
     const { signal } = opts;
-    if (now() < cooldownUntil) { log({ event: 'gemini_skipped', reason: 'cooldown' }); yield* fallback(opts); return; }
+    const models = [model, backupModel].filter(Boolean).filter((m) => !(now() < (cooldownUntil[m] || 0)));
+    if (!models.length) { log({ event: 'gemini_skipped', reason: 'cooldown' }); yield* fallback(opts); return; }
 
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -109,24 +115,43 @@ export function createGeminiLLM({
     const started = now();
     let gotToken = false;
     const total = setTimeout(() => controller.abort(), totalMs);
+    const body = JSON.stringify(buildRequest({ ...opts, thinking }));
     try {
-      const url = `https://${GEMINI_HOST}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-      const res = await withTimeout(fetchImpl(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body: JSON.stringify(buildRequest({ ...opts, thinking })),
-        signal: controller.signal,
-        redirect: 'manual', // Workers reject 'error' without a compat flag; 3xx is treated as failure below
-      }), firstTokenMs, () => controller.abort());
-      if (!res.ok) {
-        if (res.status === 429) cooldownUntil = now() + 60_000;
-        throw new Error(`gemini_http_${res.status}`);
+      let it = null;
+      let first = null;
+      for (let i = 0; i < models.length; i++) {
+        const m = models[i];
+        try {
+          const url = `https://${GEMINI_HOST}/v1beta/models/${encodeURIComponent(m)}:streamGenerateContent?alt=sse`;
+          const left = Math.max(1, firstTokenMs - (now() - started));
+          const res = await withTimeout(fetchImpl(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body,
+            signal: controller.signal,
+            redirect: 'manual', // Workers reject 'error' without a compat flag; 3xx is treated as failure below
+          }), left, () => controller.abort());
+          if (!res.ok) {
+            if (res.status === 429) cooldownUntil[m] = now() + 60_000;
+            throw new HttpError(res.status);
+          }
+          it = parseSSE(iterateBody(res.body))[Symbol.asyncIterator]();
+          const remaining = Math.max(1, firstTokenMs - (now() - started));
+          first = await withTimeout(it.next(), remaining, () => controller.abort());
+          while (!first.done && !first.value) first = await it.next();
+          if (first.done) throw new Error('gemini_empty');
+          if (i > 0) log({ event: 'gemini_backup_used', model: m });
+          break;
+        } catch (err) {
+          const retryable = err instanceof HttpError && (err.status === 429 || err.status >= 500);
+          const timeLeft = firstTokenMs - (now() - started);
+          if (retryable && i + 1 < models.length && timeLeft > 600 && !signal?.aborted) {
+            log({ event: 'gemini_retry_backup', reason: err.message });
+            continue;
+          }
+          throw err;
+        }
       }
-      const it = parseSSE(iterateBody(res.body))[Symbol.asyncIterator]();
-      const remaining = Math.max(1, firstTokenMs - (now() - started));
-      let first = await withTimeout(it.next(), remaining, () => controller.abort());
-      while (!first.done && !first.value) first = await it.next();
-      if (first.done) throw new Error('gemini_empty');
       gotToken = true;
       log({ event: 'gemini_first_token', ms: now() - started });
       yield first.value;
@@ -148,10 +173,12 @@ export function createGeminiLLM({
   };
 }
 
+export const BACKUP_MODEL = 'gemini-3.5-flash-lite';
+
 // Picks Gemini when a key is configured, otherwise the offline rule-based agent.
 export function llmFromEnv(env = {}, extra = {}) {
   if (env.GEMINI_API_KEY) {
-    return createGeminiLLM({ apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || DEFAULT_MODEL, ...extra });
+    return createGeminiLLM({ apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || DEFAULT_MODEL, backupModel: env.GEMINI_BACKUP_MODEL || BACKUP_MODEL, ...extra });
   }
   return mockLLM;
 }
