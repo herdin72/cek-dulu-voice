@@ -19,12 +19,20 @@ export const RED_FLAGS = [
     id_txt: 'dihubungi orang yang mengaku dari bank, kurir atau instansi', en_txt: 'contacted by someone claiming to be a bank, courier or official' },
 ];
 
-const ID_WORDS = /\b(saya|aku|gue|gw|nggak|gak|enggak|tidak|yang|dan|dari|kerja|bayar|dong|nih|apa|katanya|disuruh|terus|udah|sudah|kok|ini|itu|tolong|minta)\b/i;
+const ID_WORDS = /\b(saya|aku|gue|gw|nggak|gak|enggak|tidak|yang|dan|dari|kerja|bayar|dong|nih|apa|katanya|disuruh|terus|udah|sudah|kok|ini|itu|tolong|minta|tawaran|lewat|biaya|dapat|dapet|ada|mau|bisa|kalau|atau|untuk|buat|sama|gimana|kenapa|ya|iya|halo|penipuan|uang|transfer)\b/gi;
+const EN_WORDS = /\b(i|i'm|my|me|you|your|is|are|was|the|a|an|this|that|it|they|them|someone|asked|asking|want|wants|to|of|and|for|with|what|how|should|do|does|did|have|has|please|scam|money|job|offer)\b/gi;
 
-export function detectLang(text, hint) {
-  if (hint && /^id/i.test(hint)) return 'id';
-  if (hint && /^en/i.test(hint)) return 'en';
-  return ID_WORDS.test(text || '') ? 'id' : 'en';
+// Indonesian is the default and stays the default. The speech-to-text language tag is NOT
+// trusted (Deepgram/phone audio mislabels Indonesian as English). We switch to English only
+// when the caller picks it on the keypad (session.setLanguage) or the words are clearly English:
+// at least four English words and no Indonesian word at all.
+export function detectLang(text, current = 'id') {
+  const t = String(text || '');
+  const id = (t.match(ID_WORDS) || []).length;
+  const en = (t.match(EN_WORDS) || []).length;
+  if (id > 0) return 'id';
+  if (en >= 4) return 'en';
+  return current === 'en' ? 'en' : 'id';
 }
 
 export function scoreRisk(transcript) {
@@ -38,7 +46,9 @@ export function systemPrompt(lang) {
   return [
     'You are "Cek Dulu" ("check first"), a calm phone hotline that helps people in Indonesia check whether a job offer, message, investment or deal is a scam.',
     'This is a live phone call: reply in one or two short spoken sentences, under 40 words. No markdown, emoji, lists or URLs.',
-    `Reply in ${lang === 'id' ? 'casual, polite Indonesian (use "kamu")' : 'plain English'}. If the caller switches language, switch with them.`,
+    lang === 'id'
+      ? 'Always reply in casual, polite Bahasa Indonesia (use "kamu"), even if the transcript contains English words or looks garbled. Never reply in English; the caller can press 2 for English.'
+      : 'Reply in plain English. The caller chose English.',
     'Ask at most two short clarifying questions (how they were contacted, whether they were asked to pay or share a code), then give a verdict: likely scam, unclear, or looks okay. Name the main red flag and one safe next step.',
     'Never ask for or repeat OTP codes, PINs, passwords, ID numbers, card or bank details. If the caller starts reading one out, stop them kindly and tell them never to share it.',
     'You are not the police or a bank. If money is already lost, tell them to call their bank right away and report through the official channel.',
@@ -116,7 +126,7 @@ export class CekDuluSession {
 
   // Yields reply tokens for one caller turn. Pass an AbortSignal to stop mid-stream.
   async *respond(utterance, langHint, { signal } = {}) {
-    if (!this.langLocked) this.lang = detectLang(utterance, langHint);
+    if (!this.langLocked) this.lang = detectLang(utterance, this.lang);
     this.history.push({ role: 'caller', text: utterance });
     if (this.history.length > MAX_HISTORY) this.history.splice(0, this.history.length - MAX_HISTORY);
     const risk = this.risk();

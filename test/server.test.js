@@ -23,7 +23,7 @@ test('signature matches Node HMAC-SHA1 over URL + sorted params', async () => {
 test('TwiML uses Deepgram + ElevenLabs for multi-language, reconnect and per-call wss URL', () => {
   const x = twiml({ publicHost: 'example.com', callSid: 'CA123' });
   assert.match(x, /url="wss:\/\/example\.com\/ws\?callSid=CA123"/);
-  assert.match(x, /transcriptionLanguage="multi"/);
+  assert.match(x, /transcriptionLanguage="id-ID"/);
   assert.match(x, /transcriptionProvider="Deepgram"/);
   assert.match(x, /ttsProvider="ElevenLabs"/);
   assert.match(x, /applicationReconnect="true"/);

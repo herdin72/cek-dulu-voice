@@ -1,8 +1,8 @@
 // TwiML for the Twilio voice webhook: <Connect><ConversationRelay>.
-// Provider choices follow the ConversationRelay docs: automatic language detection ("multi")
-// needs Deepgram for speech-to-text and ElevenLabs for text-to-speech, otherwise the session ends.
+// Calls start in Indonesian (speech-to-text and voice). Keypad 2 switches the session to English
+// with a ConversationRelay `config` message; both languages are declared below.
 
-export const WELCOME = 'Halo, ini Cek Dulu. Ceritakan tawaran atau pesan yang bikin kamu ragu. You can also speak English.';
+export const WELCOME = 'Halo, ini Cek Dulu. Ceritakan tawaran atau pesan yang bikin kamu ragu. For English, press 2.';
 
 // Words that phone speech recognition often gets wrong in Indonesian scam stories.
 export const HINTS = ['OTP', 'Telegram', 'WhatsApp', 'top up', 'transfer', 'DANA', 'OVO', 'GoPay', 'pinjol', 'Shopee', 'Tokopedia', 'Cek Dulu'];
@@ -23,7 +23,7 @@ export function twiml({ publicHost, callSid, env = {} } = {}) {
     welcomeGreetingInterruptible: 'any',
     language: 'id-ID',
     ttsLanguage: 'id-ID',
-    transcriptionLanguage: 'multi',
+    transcriptionLanguage: 'id-ID', // fixed: 'multi' mislabelled Indonesian phone audio as English
     ttsProvider: 'ElevenLabs',
     transcriptionProvider: 'Deepgram',
     speechModel: 'nova-3-general',

@@ -33,9 +33,10 @@ const slowLLM = async function* ({ signal }) {
 
 test('first token carries the reply language and the reply ends with last:true', async () => {
   const { conn, sent } = setup();
-  await conn.handle({ type: 'prompt', voicePrompt: 'Someone on Telegram wants a fee first', lang: 'en', last: true });
+  await conn.handle({ type: 'prompt', voicePrompt: 'Someone on Telegram wants me to pay a fee for the job first', lang: 'en', last: true });
   const t = texts(sent);
   assert.equal(t[0].lang, 'en-US');
+  assert.ok(sent.some((m) => m.type === 'config' && m.session.transcriptionLanguage === 'en-US'), 'STT switched to English');
   assert.equal(t[0].interruptible, true);
   assert.equal(t.at(-1).last, true);
   assert.equal(t.filter((m) => m.lang).length, 1, 'language tag only on the first token');
@@ -106,6 +107,7 @@ test('keypad: 2 switches to English, 1 back to Indonesian, 0 ends with handoff d
   const { conn, sent, timers } = setup();
   await conn.handle({ type: 'dtmf', digit: '2' });
   assert.equal(conn.session.lang, 'en');
+  assert.deepEqual(sent.filter((m) => m.type === 'config').at(-1).session, { ttsLanguage: 'en-US', transcriptionLanguage: 'en-US' });
   assert.equal(texts(sent).at(-1).lang, 'en-US');
   await conn.handle({ type: 'dtmf', digit: '1' });
   assert.equal(conn.session.lang, 'id');
@@ -140,4 +142,11 @@ test('unknown and error messages are handled without throwing', async () => {
   await conn.handle({ type: 'info', foo: 1 });
   await conn.handle({ type: 'error', description: 'x' });
   await conn.handle(null);
+});
+
+test('Indonesian caller mislabelled en-US by STT: reply stays id-ID, no language switch', async () => {
+  const { conn, sent } = setup();
+  await conn.handle({ type: 'prompt', voicePrompt: 'Saya dapat tawaran kerja lewat WhatsApp, disuruh bayar biaya pendaftaran dulu', lang: 'en-US', last: true });
+  assert.equal(texts(sent).find((m) => m.lang).lang, 'id-ID');
+  assert.equal(sent.filter((m) => m.type === 'config').length, 0);
 });

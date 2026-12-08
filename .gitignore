@@ -5,3 +5,4 @@ node_modules/
 *.env
 NOTES.md
 *.log
+dist/

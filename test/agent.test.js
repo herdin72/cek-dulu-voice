@@ -19,11 +19,25 @@ test('impersonation and OTP requests are flagged', () => {
   assert.ok(r.hits.some((h) => h.id === 'impersonation'));
 });
 
-test('language detection follows hint first, then text', () => {
-  assert.equal(detectLang('hello there', 'id'), 'id');
-  assert.equal(detectLang('saya mau tanya dong', 'en-US'), 'en');
+test('language: Indonesian by default, STT tag ignored, English only when clearly English', () => {
   assert.equal(detectLang('saya mau tanya dong'), 'id');
   assert.equal(detectLang('is this a scam?'), 'en');
+  assert.equal(detectLang('WhatsApp Telegram OTP'), 'id'); // brand words only: stay Indonesian
+  assert.equal(detectLang('someone asked me to pay a fee for this job offer'), 'en');
+  assert.equal(detectLang('okay'), 'id');
+  assert.equal(detectLang('hmm', 'en'), 'en'); // no evidence: keep the current language
+  assert.equal(detectLang('aku ditawari kerja', 'en'), 'id');
+});
+
+test('8 Dec test call: Indonesian caller tagged en-US by STT still gets Indonesian', async () => {
+  const s = new CekDuluSession();
+  let out = '';
+  for await (const t of s.respond('Saya dapat tawaran kerja lewat WhatsApp, gajinya besar, tapi disuruh bayar biaya pendaftaran dulu.', 'en-US')) out += t;
+  assert.equal(s.lang, 'id');
+  assert.match(out, /penipuan|bayar|transfer|dihubungi/i);
+  out = '';
+  for await (const t of s.respond('Okay thank you for the information', 'en-US')) out += t;
+  assert.equal(s.lang, 'id');
 });
 
 test('session asks a question first, then gives a verdict', async () => {

@@ -46,6 +46,7 @@ export class RelayConnection {
     this.nudges = 0;
     this.ended = false;
     this.callSid = null;
+    this.sttLang = LANG_TAG.id; // TwiML starts the call in Indonesian
   }
 
   // A reconnecting socket (applicationReconnect) takes over the same call state.
@@ -106,6 +107,14 @@ export class RelayConnection {
     }, this.silenceMs);
   }
 
+  // Tells ConversationRelay to listen and speak in the session language (dynamic config).
+  syncLanguage() {
+    const tag = LANG_TAG[this.session.lang];
+    if (this.sttLang === tag) return;
+    this.sttLang = tag;
+    this.out({ type: 'config', session: { ttsLanguage: tag, transcriptionLanguage: tag } });
+  }
+
   // Sends a fixed line as one reply (first token carries the language tag).
   say(text) {
     this.out({ type: 'text', token: text, last: true, lang: LANG_TAG[this.session.lang], interruptible: true, preemptible: true });
@@ -135,7 +144,6 @@ export class RelayConnection {
     if (text !== rawText && /\[number removed\]/.test(text)) {
       // The caller is reading out a number: interject with a fixed safety line, no model call.
       this.session.history.push({ role: 'caller', text });
-      this.session.lang = this.session.langLocked ? this.session.lang : (langHint && /^en/i.test(langHint) ? 'en' : this.session.lang);
       this.say(LINES.guard[this.session.lang]);
       this.session.history.push({ role: 'agent', text: LINES.guard[this.session.lang] });
       this.current = null;
@@ -156,6 +164,7 @@ export class RelayConnection {
         if (controller.signal.aborted || this.turnId !== id) break;
         const msg = { type: 'text', token, last: false };
         if (first) {
+          this.syncLanguage();
           msg.lang = LANG_TAG[this.session.lang];
           msg.interruptible = true;
           msg.preemptible = true;
@@ -186,6 +195,7 @@ export class RelayConnection {
     if (digit === '1' || digit === '2') {
       this.cancelReply();
       this.session.setLanguage(digit === '1' ? 'id' : 'en');
+      this.syncLanguage();
       this.say((digit === '1' ? LINES.langId : LINES.langEn)[this.session.lang]);
       this.armSilence();
     }
