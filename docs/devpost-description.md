@@ -1,6 +1,6 @@
 # Devpost description (draft)
 
-Fields marked TODO are filled in once the Twilio number and the demo video exist.
+Fields marked TODO are filled in once the demo video exists.
 
 ## Project name
 Cek Dulu: call before you pay
@@ -12,9 +12,9 @@ A bilingual phone hotline that checks scams before you pay. Tell it about a susp
 Track 1: Voice AI Agent
 
 ## Try it
-- Call: **TODO +1 number** (US number; works from any phone. International call rates from your carrier may apply.)
+- Call: **+1 (839) 244-3527** (US number; works from any phone. International call rates from your carrier may apply.)
 - Say, for example: "Someone on Telegram offered me 500 thousand rupiah a day to like videos, but I have to top up 100 thousand first."
-- Try interrupting it, switching to Indonesian mid-call, or pressing 1 (Indonesian) / 2 (English) / 0 (end).
+- Try interrupting it, switching to English mid-call (press 2, or just speak English), or pressing 1 (Indonesian) / 2 (English) / 0 (end).
 - Video: TODO YouTube link
 - Code: https://github.com/herdin72/cek-dulu-voice (MIT)
 
@@ -30,16 +30,16 @@ Cek Dulu answers like a calm friend who knows the scam patterns:
 It switches language with you mid-call. You can interrupt it at any time. If you start reading out a code or card number, it stops you and tells you never to share it, and that number is removed before it is stored or sent to the AI.
 
 ## How I built it
-- **Twilio ConversationRelay** handles the phone call, speech-to-text and text-to-speech. Speech-to-text runs in Deepgram's automatic multi-language mode; replies are spoken with ElevenLabs, and each reply carries its own language tag, so the voice follows the caller between Indonesian and English.
+- **Twilio ConversationRelay** handles the phone call, speech-to-text and text-to-speech. Speech recognition runs in Deepgram with fixed id-ID transcription (automatic language detection mislabelled Indonesian phone audio as English, so the call starts in Indonesian and English is switched on by keypad 2 or clearly English speech); replies are spoken with ElevenLabs, and each reply carries its own language tag, so the voice follows the caller between Indonesian and English.
 - **A WebSocket server on Cloudflare Workers** (free plan), with one Durable Object per call. It implements the ConversationRelay protocol: streaming text tokens, interrupts, keypad input, silence handling and reconnects (`applicationReconnect`), and it validates `X-Twilio-Signature` on both the webhook and the WebSocket handshake.
-- **Google Gemini** (`gemini-3.5-flash-lite`, streaming) writes the replies. A transparent rule-based detector (upfront fee, paid "tasks", stranger on chat, urgency or secrecy, OTP or PIN request, impersonation) scores the story and passes its findings to Gemini, so answers stay grounded and explainable.
-- **Fallback by design:** if Gemini has not started answering within 2.5 seconds, is rate-limited or fails, the rule-based agent answers instead. The caller never waits in silence.
-- 36 automated tests, including the Gemini adapter (mocked streaming, timeouts, aborts), interruption behaviour, signature validation and a full WebSocket call.
+- **Google Gemini** (`gemini-3.5-flash-lite` first, with `gemini-3.5-flash` racing in parallel if the first model is slow or rate-limited; streaming) writes the replies. A transparent rule-based detector (upfront fee, paid "tasks", stranger on chat, urgency or secrecy, OTP or PIN request, impersonation) scores the story and passes its findings to Gemini, so answers stay grounded and explainable.
+- **Fallback by design:** if Gemini has not started answering within 3.5 seconds, is rate-limited or fails, the rule-based agent answers instead — and never repeats a line the caller already heard. The caller never waits in silence.
+- 52 automated tests, including the Gemini adapter (mocked streaming, timeouts, aborts), interruption behaviour, signature validation and a full WebSocket call.
 
 ## Challenges
 - **Interruptions that don't confuse the AI.** When the caller cuts in, I cancel the in-flight Gemini request and trim the agent's last turn to exactly what Twilio says was heard (`utteranceUntilInterrupt`), then tell the model it was interrupted so it doesn't repeat itself.
 - **Bilingual speech.** Automatic language detection only works with Deepgram STT plus ElevenLabs TTS, so the TwiML pins those providers and declares both languages. Each reply's first token sets its spoken language.
-- **Latency on a free stack.** Streaming tokens straight from Gemini's SSE stream to Twilio, minimal thinking, a short prompt and capped history keep the first audio quick. TODO: add measured end-to-end numbers from real calls.
+- **Latency on a free stack.** Streaming tokens straight from Gemini's SSE stream to Twilio, minimal thinking, a short prompt and capped history keep the first audio quick. Measured on real calls: flash answers with a first token in 0.4–1.2 s (10/10 probes); flash-lite sometimes stalls past 3.5 s under load, which is why flash races it in parallel. Gemini is warmed up while the call is being set up. Runs on the Gemini paid tier (about $0.003 per call) so judges never hit the free-tier daily request limit.
 - **Privacy.** Numbers are redacted before storage or the model, and nothing about the call is stored after it ends.
 
 ## Accomplishments
