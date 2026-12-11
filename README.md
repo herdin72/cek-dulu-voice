@@ -6,6 +6,8 @@ Built for the **Twilio Voice AI Hackathon, Track 1 (Voice AI Agent)** with **Twi
 
 > Call the demo line: **+1 (839) 244-3527** — Indonesian by default; press 2 for English, 0 to end the call. Free to call until judging ends (17 Feb 2027); your carrier's international rates may apply.
 
+> Demo page: https://cek-dulu-voice.aibou72.workers.dev · Demo video: https://youtu.be/hqih4MBathM
+
 ## Why
 
 Online task scams ("like videos for Rp500k a day, just top up first"), fake couriers and fake bank staff asking for OTP codes are everywhere in Indonesia. Many targets are first-time internet users, older relatives, or people who are more comfortable talking than typing into a chatbot. A phone call is the one interface everyone already knows. Cek Dulu gives them a calm second opinion before they send money.
@@ -67,7 +69,7 @@ Caller ──PSTN──> Twilio number ──webhook──> /twiml  (Cloudflare 
 
 ```bash
 npm install
-npm test          # 52 tests: rules, Gemini adapter (mocked), protocol, interruptions, signatures, WebSocket end to end, call-4 fixes
+npm test          # 54 tests: rules, Gemini adapter (mocked), protocol, interruptions, signatures, WebSocket end to end, call-4 fixes
 npm run mockcall  # a fake caller tells a scam story over the real WebSocket protocol
 ```
 

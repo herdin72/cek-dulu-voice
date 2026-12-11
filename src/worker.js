@@ -9,6 +9,7 @@ import { validateTwilio } from './signature.js';
 import { geminiWarmup, llmFromEnv, geminiProbe, createGeminiLLM, BACKUP_MODEL } from './gemini.js';
 import { RelayConnection as Relay2 } from './relay.js';
 import { CekDuluSession } from './agent.js';
+import { landingPage } from './landing.js';
 let lastDebug = 0;
 
 const log = (o) => console.log(JSON.stringify(o));
@@ -19,6 +20,12 @@ export default {
     const url = new URL(request.url);
     const publicHost = env.PUBLIC_HOST || url.host;
 
+    if (url.pathname === '/' && (request.method === 'GET' || request.method === 'HEAD')) {
+      return new Response(request.method === 'HEAD' ? null : landingPage(), {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' },
+      });
+    }
+
     if (url.pathname === '/health') {
       if (url.searchParams.get('deep') === '1' && env.GEMINI_API_KEY && Date.now() - lastProbe > 30_000) {
         lastProbe = Date.now();
@@ -28,9 +35,39 @@ export default {
     }
 
     if (url.pathname.startsWith('/debug/') && env.DEBUG_TOKEN && url.searchParams.get('t') === env.DEBUG_TOKEN) {
-      if (url.pathname === '/debug/calls') return env.CALLS.get(env.CALLS.idFromName('__debuglog')).fetch('https://do/__read');
+      // Call transcripts are no longer stored; this only wipes entries left by older versions.
+      if (url.pathname === '/debug/calls') return env.CALLS.get(env.CALLS.idFromName('__debuglog')).fetch('https://do/__wipe');
       if (Date.now() - lastDebug < 10_000) return new Response('wait', { status: 429 });
       lastDebug = Date.now();
+      if (url.pathname === '/debug/notes') {
+        const sid = url.searchParams.get('sid') || '';
+        if (!/^AC[0-9a-f]{32}$/.test(sid)) return new Response('bad', { status: 400 });
+        const c = url.searchParams.get('call') || '';
+        if (/^CA[0-9a-f]{32}$/.test(c)) {
+          const rc = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Calls/${c}.json`, { headers: { Authorization: 'Basic ' + btoa(`${sid}:${env.TWILIO_AUTH_TOKEN}`) } });
+          const jc = await rc.json().catch(() => ({}));
+          return Response.json({ status: jc.status, duration: jc.duration, start: jc.start_time, end: jc.end_time, price: jc.price, answered_by: jc.answered_by });
+        }
+        const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Notifications.json?PageSize=5`, {
+          headers: { Authorization: 'Basic ' + btoa(`${sid}:${env.TWILIO_AUTH_TOKEN}`) },
+        });
+        const j = await r.json().catch(() => ({}));
+        return Response.json((j.notifications || []).map((n) => ({ d: n.date_created, call: n.call_sid, code: n.error_code, msg: decodeURIComponent((n.message_text || '').replace(/\+/g, ' ')).slice(0, 400) })));
+      }
+      if (url.pathname === '/debug/dial' && request.method === 'POST') {
+        const sid = url.searchParams.get('sid') || '';
+        const to = url.searchParams.get('to') || '';
+        const from = url.searchParams.get('from') || '';
+        if (!/^AC[0-9a-f]{32}$/.test(sid) || !/^\+\d{8,15}$/.test(to) || !/^\+\d{8,15}$/.test(from)) return new Response('bad params', { status: 400 });
+        const body = new URLSearchParams({ To: to, From: from, Url: `https://${publicHost}/twiml`, Method: 'POST' });
+        const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Calls.json`, {
+          method: 'POST',
+          headers: { Authorization: 'Basic ' + btoa(`${sid}:${env.TWILIO_AUTH_TOKEN}`), 'Content-Type': 'application/x-www-form-urlencoded' },
+          body,
+        });
+        const j = await r.json().catch(() => ({}));
+        return Response.json({ status: r.status, call_status: j.status, call_sid: j.sid, error: j.message, code: j.code });
+      }
       if (url.pathname === '/debug/llm-test') return Response.json(await llmSelfTest(env));
       if (url.pathname === '/debug/relay-test') {
         const hint = url.searchParams.get('hint') || undefined;
@@ -126,42 +163,23 @@ export class CallRelay {
     this.state = state;
     this.env = env;
     this.conn = null;
-    this.events = [];
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === '/__relaytest') return Response.json(await relaySelfTest(this.env, Math.min(10000, Number(url.searchParams.get('gap')) || 0), url.searchParams.get('noint') === '1'));
     if (url.pathname === '/__selftest') return Response.json(await llmSelfTest(this.env, Number(url.searchParams.get('ftms')) || 2500, url.searchParams.get('th') || 'minimal', url.searchParams.get('m') || undefined));
-    if (url.pathname === '/__append') {
-      const list = (await this.state.storage.get('calls')) || [];
-      list.push(await request.json());
-      await this.state.storage.put('calls', list.slice(-10));
-      return new Response('ok');
+    if (url.pathname === '/__wipe') {
+      const old = (await this.state.storage.get('calls')) || [];
+      await this.state.storage.deleteAll();
+      return Response.json({ wiped: old.length, stored: 0 });
     }
-    if (url.pathname === '/__read') return Response.json((await this.state.storage.get('calls')) || []);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
-    const t0 = Date.now();
-    const dlog = (o) => {
-      log(o);
-      if (this.events.length < 80) {
-        const e = { ...o, at: Date.now() - t0 };
-        for (const k of Object.keys(e)) if (typeof e[k] === 'string') e[k] = e[k].slice(0, 120);
-        this.events.push(e);
-      }
-    };
-    let reply = null; // one debug entry per spoken reply instead of one per token
-    const send = (obj) => {
-      if (obj && obj.type === 'text') {
-        if (!reply && obj.token) { reply = { event: 'reply', at: Date.now() - t0, text: '' }; if (this.events.length < 80) this.events.push(reply); }
-        if (reply && obj.token && reply.text.length < 160) reply.text = (reply.text + obj.token).slice(0, 160);
-        if (obj.last) reply = null;
-      }
-      if (obj && obj.type === 'end' && this.events.length < 80) this.events.push({ event: 'end_call', at: Date.now() - t0 });
-      server.send(JSON.stringify(obj));
-    };
+    // Only operational events go to the Workers log; caller speech and replies are never stored.
+    const dlog = (o) => log(o);
+    const send = (obj) => server.send(JSON.stringify(obj));
     if (this.conn) this.conn.attach(send); // reconnect of the same call
     else this.conn = new RelayConnection({ llm: llmFromEnv(this.env, { log: dlog }), send, log: dlog });
     const conn = this.conn;
@@ -169,16 +187,9 @@ export class CallRelay {
       let msg;
       try { msg = JSON.parse(event.data); } catch { return; }
       if (msg && msg.type === 'setup') this.state.waitUntil?.(geminiWarmup(this.env));
-      if (msg && msg.type === 'interrupt') reply = null;
-      if (msg && msg.type === 'prompt' && msg.last !== false && this.events.length < 80) this.events.push({ event: 'prompt', at: Date.now() - t0, lang: msg.lang, text: String(msg.voicePrompt || '').slice(0, 60) });
       conn.handle(msg).catch((e) => dlog({ event: 'handle_failed', reason: String(e.message || e).slice(0, 80) }));
     });
-    server.addEventListener('close', () => {
-      conn.cancelReply();
-      let colo = request.cf && request.cf.colo;
-      const rec = { when: new Date().toISOString(), colo: colo || null, events: this.events };
-      this.state.waitUntil?.(this.env.CALLS.get(this.env.CALLS.idFromName('__debuglog')).fetch('https://do/__append', { method: 'POST', body: JSON.stringify(rec) }).catch(() => {}));
-    });
+    server.addEventListener('close', () => conn.cancelReply());
     return new Response(null, { status: 101, webSocket: client });
   }
 }
