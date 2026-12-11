@@ -6,7 +6,8 @@
 import { RelayConnection } from './relay.js';
 import { twiml, wsUrl } from './twiml.js';
 import { validateTwilio } from './signature.js';
-import { llmFromEnv, geminiProbe, createGeminiLLM } from './gemini.js';
+import { geminiWarmup, llmFromEnv, geminiProbe, createGeminiLLM, BACKUP_MODEL } from './gemini.js';
+import { RelayConnection as Relay2 } from './relay.js';
 import { CekDuluSession } from './agent.js';
 let lastDebug = 0;
 
@@ -31,6 +32,11 @@ export default {
       if (Date.now() - lastDebug < 10_000) return new Response('wait', { status: 429 });
       lastDebug = Date.now();
       if (url.pathname === '/debug/llm-test') return Response.json(await llmSelfTest(env));
+      if (url.pathname === '/debug/relay-test') {
+        const hint = url.searchParams.get('hint') || undefined;
+        const stub = env.CALLS.get(env.CALLS.idFromName('__relaytest_' + (hint || 'none')), hint ? { locationHint: hint } : undefined);
+        return stub.fetch('https://do/__relaytest?gap=' + (url.searchParams.get('gap') || '0') + '&noint=' + (url.searchParams.get('noint') || '0'));
+      }
       if (url.pathname === '/debug/do-test') {
         const hint = url.searchParams.get('hint') || undefined;
         const stub = env.CALLS.get(env.CALLS.idFromName('__selftest_' + (hint || 'none')), hint ? { locationHint: hint } : undefined);
@@ -71,7 +77,7 @@ export default {
 async function llmSelfTest(env, ftms = 2500, thinking = 'minimal', model) {
   const events = [];
   const t0 = Date.now();
-  const llm = createGeminiLLM({ apiKey: env.GEMINI_API_KEY, backupModel: model ? null : 'gemini-3.5-flash-lite', model: model || env.GEMINI_MODEL || undefined, firstTokenMs: ftms, totalMs: ftms + 8000, thinking: thinking === 'none' ? null : thinking, log: (e) => events.push({ ...e, at: Date.now() - t0 }), fallback: async function* () { yield '[FALLBACK]'; } });
+  const llm = createGeminiLLM({ apiKey: env.GEMINI_API_KEY, backupModel: model ? null : BACKUP_MODEL, model: model || env.GEMINI_MODEL || undefined, firstTokenMs: ftms, totalMs: ftms + 8000, thinking: thinking === 'none' ? null : thinking, log: (e) => events.push({ ...e, at: Date.now() - t0 }), fallback: async function* () { yield '[FALLBACK]'; } });
   const s = new CekDuluSession({ llm });
   const turns = [];
   for (const u of ['Saya dapat tawaran dari WhatsApp tentang kerjaan, tetapi harus bayar uang pendaftaran dulu. Gimana menurutmu?', 'Tapi kira-kira beneran atau enggak kerjaan kalau ditawarin lewat WhatsApp?']) {
@@ -84,6 +90,37 @@ async function llmSelfTest(env, ftms = 2500, thinking = 'minimal', model) {
   return { loc, model: model || env.GEMINI_MODEL || 'default', turns, events };
 }
 
+// Replays call 4's script through the SAME RelayConnection + session + live Gemini code a real
+// call uses (warm-up, interrupt, end detection), without placing a phone call.
+async function relaySelfTest(env, gapMs = 0, noInt = false) {
+  const t0 = Date.now();
+  const events = [];
+  const out = [];
+  const log = (e) => events.push({ ...e, at: Date.now() - t0 });
+  const timers = { setTimeout: (f) => { f(); return 1; }, clearTimeout: () => {} };
+  const conn = new Relay2({ llm: llmFromEnv(env, { log }), send: (m) => out.push({ ...m, at: Date.now() - t0 }), log, timers, silenceMs: 0, endDelayMs: 0 });
+  await conn.handle({ type: 'setup', callSid: 'CAselftest' });
+  await geminiWarmup(env);
+  const turns = [];
+  const script = [
+    { type: 'prompt', voicePrompt: 'Saya menerima tawaran pekerjaan dari WhatsApp, tetapi saya harus daftar terlebih dahulu menggunakan uang atau bayar terlebih dahulu.', lang: 'id-ID' },
+    { type: 'interrupt', utteranceUntilInterrupt: '', durationUntilInterruptMs: 4000 },
+    { type: 'prompt', voicePrompt: 'Oke, terus langkah selanjutnya kira-kira aku harus gimana? Cari lagi kah atau diem aja?', lang: 'id-ID' },
+    { type: 'prompt', voicePrompt: 'Cukup segitu aja.', lang: 'id-ID' },
+  ];
+  for (const msg of script) {
+    if (noInt && msg.type === 'interrupt') continue;
+    const n = out.length; const st = Date.now();
+    await conn.handle(msg);
+    if (msg.type !== 'prompt') continue;
+    if (gapMs && turns.length) await new Promise((r) => setTimeout(r, gapMs));
+    const toks = out.slice(n).filter((m) => m.type === 'text');
+    const first = toks.find((m) => m.token);
+    turns.push({ said: msg.voicePrompt.slice(0, 50), firstMs: first ? first.at - (st - t0) : null, reply: toks.map((m) => m.token).join('').slice(0, 220), ended: out.slice(n).some((m) => m.type === 'end') });
+  }
+  return { model: env.GEMINI_MODEL || 'default', turns, events: events.filter((e) => e.event !== 'first_token') };
+}
+
 export class CallRelay {
   constructor(state, env) {
     this.state = state;
@@ -94,6 +131,7 @@ export class CallRelay {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === '/__relaytest') return Response.json(await relaySelfTest(this.env, Math.min(10000, Number(url.searchParams.get('gap')) || 0), url.searchParams.get('noint') === '1'));
     if (url.pathname === '/__selftest') return Response.json(await llmSelfTest(this.env, Number(url.searchParams.get('ftms')) || 2500, url.searchParams.get('th') || 'minimal', url.searchParams.get('m') || undefined));
     if (url.pathname === '/__append') {
       const list = (await this.state.storage.get('calls')) || [];
@@ -108,14 +146,20 @@ export class CallRelay {
     const t0 = Date.now();
     const dlog = (o) => {
       log(o);
-      if (this.events.length < 60) {
+      if (this.events.length < 80) {
         const e = { ...o, at: Date.now() - t0 };
         for (const k of Object.keys(e)) if (typeof e[k] === 'string') e[k] = e[k].slice(0, 120);
         this.events.push(e);
       }
     };
+    let reply = null; // one debug entry per spoken reply instead of one per token
     const send = (obj) => {
-      if (obj && obj.type === 'text' && obj.token && this.events.length < 60) this.events.push({ event: 'out', at: Date.now() - t0, tok: String(obj.token).slice(0, 60) });
+      if (obj && obj.type === 'text') {
+        if (!reply && obj.token) { reply = { event: 'reply', at: Date.now() - t0, text: '' }; if (this.events.length < 80) this.events.push(reply); }
+        if (reply && obj.token && reply.text.length < 160) reply.text = (reply.text + obj.token).slice(0, 160);
+        if (obj.last) reply = null;
+      }
+      if (obj && obj.type === 'end' && this.events.length < 80) this.events.push({ event: 'end_call', at: Date.now() - t0 });
       server.send(JSON.stringify(obj));
     };
     if (this.conn) this.conn.attach(send); // reconnect of the same call
@@ -124,7 +168,9 @@ export class CallRelay {
     server.addEventListener('message', (event) => {
       let msg;
       try { msg = JSON.parse(event.data); } catch { return; }
-      if (msg && msg.type === 'prompt' && msg.last !== false && this.events.length < 60) this.events.push({ event: 'prompt', at: Date.now() - t0, lang: msg.lang, text: String(msg.voicePrompt || '').slice(0, 60) });
+      if (msg && msg.type === 'setup') this.state.waitUntil?.(geminiWarmup(this.env));
+      if (msg && msg.type === 'interrupt') reply = null;
+      if (msg && msg.type === 'prompt' && msg.last !== false && this.events.length < 80) this.events.push({ event: 'prompt', at: Date.now() - t0, lang: msg.lang, text: String(msg.voicePrompt || '').slice(0, 60) });
       conn.handle(msg).catch((e) => dlog({ event: 'handle_failed', reason: String(e.message || e).slice(0, 80) }));
     });
     server.addEventListener('close', () => {

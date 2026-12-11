@@ -4,7 +4,7 @@
 
 Built for the **Twilio Voice AI Hackathon, Track 1 (Voice AI Agent)** with **Twilio ConversationRelay** and **Google Gemini**.
 
-> Call the demo line: **+1 XXX XXX XXXX** (number added once the Twilio account is live)
+> Call the demo line: **+1 (839) 244-3527** — Indonesian by default; press 2 for English, 0 to end the call. Free to call until judging ends (17 Feb 2027); your carrier's international rates may apply.
 
 ## Why
 
@@ -13,10 +13,10 @@ Online task scams ("like videos for Rp500k a day, just top up first"), fake cour
 ## What it does
 
 - **Talks like a person, on a normal phone call.** Short spoken answers, at most two clarifying questions, then a verdict: *likely scam*, *unclear* or *looks okay*.
-- **Switches language mid-call.** Speech-to-text runs in automatic multi-language mode, and every reply is spoken in the caller's current language (Indonesian or English). Keypad 1 = Indonesian, 2 = English.
+- **Indonesian by default, English on request.** Calls start in Indonesian: speech recognition runs in id-ID and every reply is Indonesian unless the caller presses 2 or speaks clearly in English (four or more English words, no Indonesian words). Each reply carries its own language tag, so the voice follows the caller when they switch mid-call. Keypad 1 = Indonesian, 2 = English, 0 = end the call.
 - **Handles interruptions properly.** When the caller talks over the agent, the reply stops at once, the unfinished LLM request is cancelled, and the conversation history keeps only the words the caller actually heard, so the agent never "remembers" saying things it didn't.
 - **Never asks for secrets.** Any run of four or more digits (OTP, PIN, card or ID numbers) is removed before it is stored or sent to the model. Instead the agent cuts in with a safety line: don't read that number to anyone, including me.
-- **Hybrid brain.** A transparent rule-based detector (upfront fees, paid "tasks", stranger on Telegram/WhatsApp, urgency, OTP requests, impersonation) scores each call and feeds its findings to Gemini as context. If Gemini is slow or unavailable, the same rules answer instead, so the caller never hears dead air.
+- **Hybrid brain.** A transparent rule-based detector (upfront fees, paid "tasks", stranger on Telegram/WhatsApp, urgency, OTP requests, impersonation) scores each call and feeds its findings to Gemini as context. Gemini (`gemini-3.5-flash-lite` first, with `gemini-3.5-flash` racing in parallel if the first model is slow or rate-limited) writes the spoken reply. If Gemini is slow or unavailable, the same rules answer instead, so the caller never hears dead air — and a fallback answer never repeats a line the caller already heard.
 - **Polite endings.** A gentle nudge after silence, then a goodbye; press 0 or say goodbye to end. The call ends with handoff data (reason, risk level, number of turns), with no transcript stored.
 
 ## Architecture
@@ -25,7 +25,7 @@ Online task scams ("like videos for Rp500k a day, just top up first"), fake cour
 Caller ──PSTN──> Twilio number ──webhook──> /twiml  (Cloudflare Worker)
                        │                         returns <Connect><ConversationRelay>
                        │
-                       └── ConversationRelay (Deepgram STT "multi", ElevenLabs TTS)
+                       └── ConversationRelay (Deepgram STT id-ID, ElevenLabs TTS, both languages declared)
                                  │  JSON over WebSocket (wss://.../ws?callSid=...)
                                  ▼
                      Durable Object "CallRelay" (one per call)
@@ -33,7 +33,7 @@ Caller ──PSTN──> Twilio number ──webhook──> /twiml  (Cloudflare 
                        CekDuluSession: rules + history + language
                                  │  streaming SSE
                                  ▼
-                     Gemini (gemini-3.5-flash-lite, streamGenerateContent)
+                     Gemini (gemini-3.5-flash-lite primary, gemini-3.5-flash hedge, streaming SSE)
 ```
 
 | File | Role |
@@ -41,7 +41,7 @@ Caller ──PSTN──> Twilio number ──webhook──> /twiml  (Cloudflare 
 | `src/agent.js` | Red-flag rules, risk score, prompts, conversation session, offline fallback agent |
 | `src/gemini.js` | Streaming Gemini adapter: SSE parsing, first-token timeout, abort on interrupt, 429 cool-down, fallback |
 | `src/relay.js` | ConversationRelay protocol handler: streaming text tokens, per-reply language, interruptions, silence timer, keypad, number redaction, reconnect |
-| `src/twiml.js` | TwiML with Deepgram + ElevenLabs (required for `multi` language detection), `<Language>` entries for id-ID and en-US, speech hints |
+| `src/twiml.js` | TwiML with Deepgram nova-3-general + ElevenLabs TTS, `<Language>` entries for id-ID and en-US, fixed id-ID transcription, speech hints |
 | `src/signature.js` | `X-Twilio-Signature` validation (Web Crypto), for the webhook and the WebSocket handshake |
 | `src/worker.js` | Cloudflare Workers entry + Durable Object (free plan) |
 | `src/server.js` | Plain Node server (local dev or any VM) with the same behaviour |
@@ -49,10 +49,12 @@ Caller ──PSTN──> Twilio number ──webhook──> /twiml  (Cloudflare 
 ### Latency choices
 
 - Tokens are streamed to Twilio as soon as Gemini produces them (SSE), not after the full answer; the first token carries the reply language.
-- `gemini-3.5-flash-lite` with minimal thinking and a 160-token cap. One live test from Indonesia: first streamed event after about 1.2 s, full reply in about 1.4 s.
-- First-token timeout of 2.5 s: if Gemini has not started speaking by then, the rule-based answer is spoken instead.
+- `gemini-3.5-flash-lite` is the primary model, with minimal thinking and a 160-token cap. If it has not started answering within 1.3 s, or returns 429/5xx, `gemini-3.5-flash` races in parallel and the first answer wins (flash measured 0.4–1.2 s first token in 10/10 probes; flash-lite sometimes stalls past 3.5 s under load). A single retry covers a 503 from flash-lite.
+- First-token timeout of 3.5 s: if Gemini has not started speaking by then, the rule-based answer is spoken instead.
+- Gemini is warmed up while the call is being set up, so the first turn is usually the fastest. A per-day 429 puts the model on a 30-minute cool-down instead of retrying into the limit.
 - Short system prompt and history capped at 12 turns.
 - STT speech hints for words phone recognition often misses (OTP, Telegram, top up, DANA, OVO, GoPay, pinjol).
+- Free-tier note: flash has a low per-day request limit on the free tier (~20/day observed), so the paid tier is enabled before submission; at paid-tier prices a 6-turn call costs about $0.003.
 
 ### Interruption choices
 
@@ -65,7 +67,7 @@ Caller ──PSTN──> Twilio number ──webhook──> /twiml  (Cloudflare 
 
 ```bash
 npm install
-npm test          # 36 tests: rules, Gemini adapter (mocked), protocol, interruptions, signatures, WebSocket end to end
+npm test          # 52 tests: rules, Gemini adapter (mocked), protocol, interruptions, signatures, WebSocket end to end, call-4 fixes
 npm run mockcall  # a fake caller tells a scam story over the real WebSocket protocol
 ```
 

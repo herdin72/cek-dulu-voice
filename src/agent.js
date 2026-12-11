@@ -82,7 +82,7 @@ export function verdictText(lang, risk) {
   const flags = risk.hits.map((h) => (lang === 'id' ? h.id_txt : h.en_txt)).slice(0, 2).join(lang === 'id' ? ' dan ' : ' and ');
   if (risk.level === 'high') {
     return lang === 'id'
-      ? `Ini kemungkinan besar penipuan, karena kamu ${flags}. Jangan transfer apa pun dan blokir kontaknya.`
+      ? `Ini kemungkinan besar penipuan, karena kamu ${flags}. Jangan transfer apa pun, dan blokir saja nomornya.`
       : `This is very likely a scam, because you were ${flags}. Don't send any money and block the contact.`;
   }
   if (risk.level === 'medium') {
@@ -117,9 +117,9 @@ const FOLLOW_UPS = {
 // Deterministic stand-in for the LLM. Used offline, in tests, and as the fallback
 // whenever Gemini is slow or unavailable, so a caller never hears dead air.
 // It never says the same sentence twice in a row: after the verdict it moves to follow-ups.
-export async function* mockLLM({ lang, transcript, turn, signal, history = [] }) {
+export async function* mockLLM({ lang, transcript, turn, signal, history = [], spoken = [], verdictGiven = false }) {
   const risk = scoreRisk(transcript);
-  const said = history.filter((m) => m.role === 'agent').map((m) => m.text.trim());
+  const said = [...history.filter((m) => m.role === 'agent').map((m) => m.text.trim()), ...spoken.map((x) => x.trim())];
   const L = lang === 'en' ? 'en' : 'id';
   const candidates = [];
   if (turn < 2 && risk.level !== 'high') {
@@ -127,7 +127,9 @@ export async function* mockLLM({ lang, transcript, turn, signal, history = [] })
       ? 'Oke, aku catat. Kamu dihubungi lewat apa, dan apakah diminta bayar atau transfer sesuatu?'
       : 'Got it. How did they contact you, and did they ask you to pay or transfer anything?');
   }
-  candidates.push(verdictText(L, risk), ...FOLLOW_UPS[L]);
+  // If a verdict was already given (by Gemini in its own words, or by us), go straight to follow-ups.
+  if (!verdictGiven) candidates.push(verdictText(L, risk));
+  candidates.push(...FOLLOW_UPS[L]);
   const reply = candidates.find((c) => !said.includes(c.trim())) || FOLLOW_UPS[L][said.length % FOLLOW_UPS[L].length];
   for (const w of wordTokens(reply)) {
     if (signal?.aborted) return;
@@ -146,6 +148,7 @@ export class CekDuluSession {
     this.turn = 0;
     this.interruptedAt = null;
     this.verdictGiven = false;
+    this.spoken = []; // every full line we started saying; interruptions never shorten it
   }
 
   callerTranscript() {
@@ -166,6 +169,7 @@ export class CekDuluSession {
     const risk = this.risk();
     if (this.verdictGiven && isAcknowledgement(utterance)) {
       const line = closingText(this.lang);
+      this.spoken.push(line);
       this.history.push({ role: 'agent', text: line });
       this.interruptedAt = null;
       this.turn += 1;
@@ -173,6 +177,7 @@ export class CekDuluSession {
       return;
     }
     const agentTurn = { role: 'agent', text: '' };
+    let full = ''; // what we generated, even if an interruption later shortens agentTurn.text
     const priorHistory = this.history.slice();
     this.history.push(agentTurn);
     try {
@@ -181,6 +186,8 @@ export class CekDuluSession {
         transcript: this.callerTranscript(),
         turn: this.turn,
         history: priorHistory,
+        spoken: this.spoken.slice(),
+        verdictGiven: this.verdictGiven,
         system: systemPrompt(this.lang),
         context: riskContext(risk, this.lang),
         risk,
@@ -189,11 +196,13 @@ export class CekDuluSession {
       })) {
         if (signal?.aborted) break;
         agentTurn.text += token;
+        full += token;
         yield token;
       }
     } finally {
+      if (full.trim()) this.spoken.push(full.trim());
       if (!agentTurn.text && this.history.at(-1) === agentTurn) this.history.pop();
-      if (/penipuan|tanda bahaya|belum ada tanda|scam|warning sign|scam signs|blokir|block the contact|jangan transfer|don't send/i.test(agentTurn.text)) this.verdictGiven = true;
+      if (/penipuan|tanda bahaya|belum ada tanda|scam|warning sign|scam signs|blokir|block the contact|jangan transfer|don't send/i.test(full)) this.verdictGiven = true;
       this.interruptedAt = null;
       this.turn += 1;
     }
